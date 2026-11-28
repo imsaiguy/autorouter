@@ -183,6 +183,7 @@ class Track:
     y2: float
     width: float
     layer: str
+    locked: bool = False        # locked in KiCad: the clean-up never reshapes it
 
 
 @dataclass
@@ -193,6 +194,7 @@ class Via:
     diameter: float
     drill: float = 0.0
     layers: Optional[Set[str]] = None   # None = through all copper
+    locked: bool = False
 
 
 @dataclass
@@ -231,6 +233,17 @@ class Board:
     def nets(self) -> List[str]:
         return sorted({p.net for p in self.pads if p.net})
 
+    def sort_items(self) -> "Board":
+        """Put pads, tracks, vias and holes in one fixed order, so the routing does not
+        depend on the order KiCad stored them in (which follows its random item ids)."""
+        def r(v):
+            return round(v, 4)
+        self.pads.sort(key=lambda p: (p.ref, p.net, r(p.x), r(p.y)))
+        self.tracks.sort(key=lambda t: (t.net, t.layer, sorted([(r(t.x1), r(t.y1)), (r(t.x2), r(t.y2))]), r(t.width)))
+        self.vias.sort(key=lambda v: (v.net, r(v.x), r(v.y)))
+        self.holes.sort()
+        return self
+
 
 @dataclass
 class RouteSettings:
@@ -240,6 +253,8 @@ class RouteSettings:
     via_drill: float = 0.3
     edge_clearance: float = 0.5
     hole_clearance: float = 0.25          # copper to drilled hole (KiCad default)
+    hole_to_hole: float = 0.25            # drilled hole to drilled hole, edge to edge (KiCad default)
+    stall_passes: int = 0                 # passes without a new low in overused cells before giving up (0: default)
     grid: Optional[float] = None          # None -> track_width + clearance
     layers: Optional[List[str]] = None    # None -> all copper layers
     layer_directions: Optional[Sequence[str]] = None  # 'H'/'V'/'-' per layer; None -> alternate

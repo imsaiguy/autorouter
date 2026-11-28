@@ -92,6 +92,7 @@ class NetJob:
     width: float = 0.0        # track width to draw (mm)
     neck_width: float = 0.0   # width where it necks down (mm)
     claim_r: int = 0
+    neck_r: int = 0           # what it still claims where it necks down (a grid finer than width + clearance)
     # fine-pitch pads: grid cells reached by a short off-grid stub from the pad centre
     # cell -> (pad x, pad y, cells the stub keeps other nets away from)
     escapes: Dict[int, Tuple[float, float, List[int]]] = field(default_factory=dict)
@@ -102,6 +103,10 @@ class NetJob:
     half_bad: Optional[bytearray] = None  # half-pitch map: 1 = too close to fixed copper
     half_x: int = 0
     half_plane: int = 0
+    # a net class with a bigger clearance: the cells its vias claim, and via spots that are
+    # too close to other nets' fixed copper for it (closed while it routes)
+    via_fp: Optional[List[Tuple[int, int]]] = None
+    via_bad: List[int] = field(default_factory=list)
 
     @property
     def supply(self) -> bool:
@@ -383,10 +388,23 @@ def _cluster(net: str, pads: List[Pad], tracks: List[Track], vias: List[Via]):
         return bool(A.layers & B.layers) and (A.distance(B.x, B.y) <= 0.0 or
                                               B.distance(A.x, A.y) <= 0.0)
 
-    for i in range(len(items)):
-        for j in range(i + 1, len(items)):
-            if touches(items[i], items[j]):
+    def box(it):
+        k, X = it
+        if k == "t":
+            m = X.width / 2 + 1e-6
+            return min(X.x1, X.x2) - m, min(X.y1, X.y2) - m, max(X.x1, X.x2) + m, max(X.y1, X.y2) + m
+        r = X.diameter / 2 if k == "v" else X.radius()
+        return X.x - r, X.y - r, X.x + r, X.y + r
+    # only items whose boxes overlap can touch: sweep along x
+    boxes = [box(it) for it in items]
+    active: List[int] = []
+    for i in sorted(range(len(items)), key=lambda i: boxes[i][0]):
+        x0, y0, _, y1 = boxes[i]
+        active = [j for j in active if boxes[j][2] >= x0]
+        for j in active:
+            if boxes[j][1] <= y1 and boxes[j][3] >= y0 and find(i) != find(j) and touches(items[i], items[j]):
                 union(i, j)
+        active.append(i)
     groups: Dict[int, list] = {}
     for i, it in enumerate(items):
         groups.setdefault(find(i), []).append(it)
@@ -605,6 +623,8 @@ def build_problem(board: Board, settings: RouteSettings,
 
     w2 = s.track_width / 2.0
     vr = s.via_diameter / 2.0
+    # a new via's drill keeps hole_clearance from other nets' copper (drill-to-copper)
+    hole_reach = s.via_drill / 2.0 + s.hole_clearance + HALO_MARGIN
     owner = array('i', [FREE]) * grid.size        # typed: the compiled search reads it in place
 
     def sag(R: float) -> float:
@@ -650,7 +670,9 @@ def build_problem(board: Board, settings: RouteSettings,
             kl = [lidx[l] for l in klayers if l in lidx]
             edges = [(r[i][0], r[i][1], r[(i + 1) % len(r)][0], r[(i + 1) % len(r)][1]) for r in rings for i in range(len(r))]
             inside = set(_rings_inside(grid, rings))
-            for (r_band, apply) in ((w2, no_t), (vr, no_v)):
+            # (a track's band is grown like every other halo: a 45-degree step between two
+            # clear cell centres cut the corner of an antenna keep-out)
+            for (r_band, apply, for_tracks) in ((sag(w2), no_t, True), (vr, no_v, False)):
                 if not apply:
                     continue
                 cells = set(inside)
@@ -662,7 +684,7 @@ def build_problem(board: Board, settings: RouteSettings,
                             if seg_point_dist(*grid.center(x, y), x1, y1, x2, y2) < r_band + 1e-3:
                                 cells.add(y * nx + x)
                 for xy in cells:
-                    if r_band is w2:
+                    if for_tracks:
                         for l in kl:
                             owner[l * grid.plane + xy] = BLOCKED
                     else:
@@ -673,7 +695,7 @@ def build_problem(board: Board, settings: RouteSettings,
             n = nid(pad.net)
             cl = max(s.clearance_for(pad.net), pad.clearance) + HALO_MARGIN
             r_trk = sag(cl + w2)
-            r_via = cl + vr
+            r_via = max(cl + vr, hole_reach)
             R = pad.radius() + max(r_trk, r_via)
             xr, yr = grid.cells_near(pad.x - R, pad.y - R, pad.x + R, pad.y + R)
             pad_l = [lidx[l] for l in pad.layers if l in lidx]
@@ -702,7 +724,7 @@ def build_problem(board: Board, settings: RouteSettings,
                     if d < vr and not s.allow_via_in_pad:
                         via_owner[y * nx + x] = BLOCKED
             if pad.drill > 0:   # the hole goes through every layer
-                hole_r = sag(pad.drill / 2 + cl + w2)
+                hole_r = sag(pad.drill / 2 + max(cl, s.hole_clearance + HALO_MARGIN) + w2)
                 xr, yr = grid.cells_near(pad.x - hole_r, pad.y - hole_r, pad.x + hole_r, pad.y + hole_r)
                 for y in yr:
                     for x in xr:
@@ -714,7 +736,7 @@ def build_problem(board: Board, settings: RouteSettings,
 
         for (hx, hy, hd) in board.holes:
             hc = max(s.clearance, s.hole_clearance)
-            rt, rv = sag(hd / 2 + hc + w2), hd / 2 + hc + vr
+            rt, rv = sag(hd / 2 + hc + w2), hd / 2 + max(hc + vr, s.via_drill / 2 + s.hole_to_hole + 0.01)
             xr, yr = grid.cells_near(hx - rv, hy - rv, hx + rv, hy + rv)
             for y in yr:
                 for x in xr:
@@ -734,7 +756,7 @@ def build_problem(board: Board, settings: RouteSettings,
             l = lidx[t.layer]
             cl = s.clearance_for(t.net) + HALO_MARGIN
             r_trk = sag(t.width / 2 + cl + w2)
-            r_via = t.width / 2 + cl + vr
+            r_via = t.width / 2 + max(cl + vr, hole_reach)
             R = max(r_trk, r_via)
             xr, yr = grid.cells_near(min(t.x1, t.x2) - R, min(t.y1, t.y2) - R,
                                      max(t.x1, t.x2) + R, max(t.y1, t.y2) + R)
@@ -749,10 +771,13 @@ def build_problem(board: Board, settings: RouteSettings,
         for v in board.vias:
             n = nid(v.net)
             cl = s.clearance_for(v.net) + HALO_MARGIN
-            r_trk = sag(v.diameter / 2 + cl + w2)
-            r_via = v.diameter / 2 + cl + vr
+            vd2 = (v.drill or s.via_drill) / 2
+            r_trk = sag(max(v.diameter / 2 + cl, vd2 + s.hole_clearance + HALO_MARGIN) + w2)
+            r_via = max(v.diameter / 2 + max(cl + vr, hole_reach), vd2 + s.hole_clearance + HALO_MARGIN + vr)
             vl = [lidx[l] for l in (v.layers or layers) if l in lidx]
-            xr, yr = grid.cells_near(v.x - r_via, v.y - r_via, v.x + r_via, v.y + r_via)
+            r_hole = vd2 + s.via_drill / 2 + s.hole_to_hole + 0.01
+            r_far = max(r_via, r_hole)
+            xr, yr = grid.cells_near(v.x - r_far, v.y - r_far, v.x + r_far, v.y + r_far)
             for y in yr:
                 for x in xr:
                     cx, cy = grid.center(x, y)
@@ -762,6 +787,10 @@ def build_problem(board: Board, settings: RouteSettings,
                             _mark(owner, grid.idx(x, y, l), n)
                     if d < r_via:
                         _mark(via_owner, y * nx + x, n)
+                    # hole to hole: no new via of any net this close, the via's own net included
+                    # (on the very same spot the route just uses the via that is there)
+                    if 1e-3 < d < r_hole:
+                        via_owner[y * nx + x] = BLOCKED
 
     stamp(grid, owner, via_owner)
     # The middle points of 45-degree steps (a grid shifted by half a cell both ways): a
@@ -954,6 +983,13 @@ def build_problem(board: Board, settings: RouteSettings,
                     # a grid point inside a fine-pitch pin, at its edge, can be too close to
                     # the neighbouring pin for a track centred there: not a connection point
                     c_ = {c for c in c_ if owner[c] in (FREE, n)}
+                else:
+                    # the same along existing copper: a narrow fan-out track between two
+                    # pins is no place to join with a full-width track (a route ran along
+                    # one 0.19 mm from the next pin); joined further out, where there is room
+                    ok_ = {c for c in c_ if owner[c] in (FREE, n)}
+                    if ok_ or any(k_ == "p" for k_, _ in cl):
+                        c_ = ok_
                 cells |= c_
                 pts.append(pt)
                 if kind == "p":
@@ -1030,7 +1066,7 @@ def build_problem(board: Board, settings: RouteSettings,
         zone_vias[net_ids[name]] = cols
 
     # ---- via footprint (cells a via claims on every layer)
-    R = vr + s.clearance + w2
+    R = max(vr + s.clearance, s.via_drill / 2 + s.hole_clearance) + w2
     k = int(math.ceil(R / p))
     fp = [(dx, dy) for dy in range(-k, k + 1) for dx in range(-k, k + 1)
           if math.hypot(dx, dy) * p < R - 1e-9]
@@ -1046,6 +1082,7 @@ def build_problem(board: Board, settings: RouteSettings,
     jobs = [j for j in jobs if j.terminals]
     for job in jobs:
         _net_class_claims(job, grid, owner, s, board, lidx, pad_cells_all)
+        _net_class_vias(job, grid, via_owner, s, board, lidx)
         if job.name in s.net_rules:
             W, C = s.net_rules[job.name]
             msg = f"net class: {W:.3f} mm ({W / 0.0254:.0f} mil) track, {max(C, s.clearance):.3f} mm clearance"
@@ -1079,6 +1116,46 @@ def _rows_to_bytes(rows: List[int], nx: int) -> bytes:
     return bytes(out)
 
 
+def _net_class_vias(job: NetJob, grid: Grid, via_owner, s: RouteSettings, board: Board,
+                    lidx: Dict[str, int]) -> None:
+    """Vias of a net whose class clearance C is bigger than the board's: the shared via map
+    keeps only each obstacle's own clearance from them."""
+    C = s.clearance_for(job.name)
+    if C <= s.clearance + 1e-9:
+        return
+    p = grid.pitch
+    vr = s.via_diameter / 2
+    R = max(vr + C, s.via_drill / 2 + s.hole_clearance) + s.track_width / 2
+    k = int(math.ceil(R / p))
+    job.via_fp = [(dx, dy) for dy in range(-k, k + 1) for dx in range(-k, k + 1)
+                  if math.hypot(dx, dy) * p < R - 1e-9]
+    nx = grid.nx
+    bad = set()
+
+    def close(x0, y0, x1, y1, dist, reach):
+        xr, yr = grid.cells_near(x0 - reach, y0 - reach, x1 + reach, y1 + reach)
+        for y in yr:
+            for x in xr:
+                xy = y * nx + x
+                if via_owner[xy] != BLOCKED and xy not in bad and dist(*grid.center(x, y)) < reach:
+                    bad.add(xy)
+    for pad in board.pads:
+        if pad.net != job.name or not pad.net:
+            reach = max(C, pad.clearance) + HALO_MARGIN + vr
+            Rp = pad.radius()
+            close(pad.x - Rp, pad.y - Rp, pad.x + Rp, pad.y + Rp, pad.distance, reach)
+    for t in board.tracks:
+        if t.net != job.name and t.layer in lidx:
+            close(min(t.x1, t.x2), min(t.y1, t.y2), max(t.x1, t.x2), max(t.y1, t.y2),
+                  lambda x, y, t=t: seg_point_dist(x, y, t.x1, t.y1, t.x2, t.y2),
+                  t.width / 2 + C + HALO_MARGIN + vr)
+    for v in board.vias:
+        if v.net != job.name:
+            close(v.x, v.y, v.x, v.y, lambda x, y, v=v: math.hypot(x - v.x, y - v.y),
+                  v.diameter / 2 + C + HALO_MARGIN + vr)
+    job.via_bad = sorted(bad)
+
+
 def _net_class_claims(job: NetJob, grid: Grid, owner: List[int], s: RouteSettings,
                       board: Optional[Board] = None, lidx: Optional[Dict[str, int]] = None,
                       pad_cells: Optional[Set[int]] = None) -> None:
@@ -1098,10 +1175,16 @@ def _net_class_claims(job: NetJob, grid: Grid, owner: List[int], s: RouteSetting
     p = grid.pitch
     job.width = W
     job.neck_width = min(W, w)
-    r = max(0, int(math.ceil(((W + w) / 2 + C) / p - 1.0 - 1e-6)))
-    # the grid itself already guarantees clearance for a grid-width track
-    if W <= w + 1e-9 and C <= s.clearance + 1e-9:
-        r = 0
+    if p >= w + s.clearance - 1e-9:
+        r = max(0, int(math.ceil(((W + w) / 2 + C) / p - 1.0 - 1e-6)))
+        # the grid itself already guarantees clearance for a grid-width track
+        if W <= w + 1e-9 and C <= s.clearance + 1e-9:
+            r = 0
+    else:
+        # a grid finer than width + clearance: every net claims its own half of the distance
+        # (two claims may not overlap, so tracks i and j end up r_i + r_j + 1 cells apart)
+        r = max(0, int(math.ceil((W + C) / 2 / p - 0.5 - 1e-6)))
+        job.neck_r = max(0, int(math.ceil((job.neck_width + s.clearance) / 2 / p - 0.5 - 1e-6)))
     job.claim_r = r
     if r == 0:
         return
@@ -1172,7 +1255,8 @@ def _net_class_claims(job: NetJob, grid: Grid, owner: List[int], s: RouteSetting
         for v in board.vias:
             if v.net == job.name:
                 continue
-            R = v.diameter / 2 + grow(W2 + max(C, s.clearance_for(v.net)))
+            R = max(v.diameter / 2 + grow(W2 + max(C, s.clearance_for(v.net))),
+                    (v.drill or s.via_drill) / 2 + grow(W2 + s.hole_clearance))
             vl = [lidx[l] for l in (v.layers or grid.layers) if l in lidx]
             mark(("via", id(v), round(R, 6)), v.x - R, v.y - R, v.x + R, v.y + R,
                  lambda x, y, v=v, R=R: math.hypot(x - v.x, y - v.y) < R, vl)
@@ -1427,11 +1511,16 @@ def _add_escapes(jobs: List[NetJob], grid: Grid, owner: List[int], s: RouteSetti
                 span = max(reach, pad.radius() + LOCAL_R)        # how far the local search may go
                 near = [q for q in pads_all if (q.net != job.name or not q.net) and
                         abs(q.x - pad.x) < span + q.radius() + 1.0 and abs(q.y - pad.y) < span + q.radius() + 1.0]
-                trk = [tr for tr in board.tracks if tr.net != job.name and
-                       min(tr.x1, tr.x2) < pad.x + span + 1 and max(tr.x1, tr.x2) > pad.x - span - 1 and
-                       min(tr.y1, tr.y2) < pad.y + span + 1 and max(tr.y1, tr.y2) > pad.y - span - 1]
-                vias = [v for v in board.vias if v.net != job.name and
-                        abs(v.x - pad.x) < span + 1 and abs(v.y - pad.y) < span + 1]
+                trk: Dict[str, list] = {}
+                for tr in board.tracks:
+                    if tr.net != job.name and \
+                            min(tr.x1, tr.x2) < pad.x + span + 1 and max(tr.x1, tr.x2) > pad.x - span - 1 and \
+                            min(tr.y1, tr.y2) < pad.y + span + 1 and max(tr.y1, tr.y2) > pad.y - span - 1:
+                        trk.setdefault(tr.layer, []).append(
+                            (tr, tr.width / 2 + max(clj, s.clearance_for(tr.net)),
+                             min(tr.x1, tr.x2), max(tr.x1, tr.x2), min(tr.y1, tr.y2), max(tr.y1, tr.y2)))
+                vias = [(v, v.diameter / 2 + max(clj, s.clearance_for(v.net))) for v in board.vias
+                        if v.net != job.name and abs(v.x - pad.x) < span + 1 and abs(v.y - pad.y) < span + 1]
                 holes = [h for h in board.holes if abs(h[0] - pad.x) < span + 2 and abs(h[1] - pad.y) < span + 2]
 
                 def stub_ok(bx, by, lname, hw=w2, ax=None, ay=None, pad=pad, near=near, trk=trk, vias=vias, holes=holes):
@@ -1450,13 +1539,17 @@ def _add_escapes(jobs: List[NetJob], grid: Grid, owner: List[int], s: RouteSetti
                         need = hw + max(clj, s.clearance_for(q.net), q.clearance) - 1e-6
                         if q.seg_distance(px_, py_, bx, by) < need:
                             return False
-                    for tr in trk:
-                        if tr.layer == lname and _seg_seg_dist(px_, py_, bx, by, tr.x1, tr.y1, tr.x2, tr.y2) \
-                                < tr.width / 2 + hw + max(clj, s.clearance_for(tr.net)) - 1e-6:
+                    for tr, r0, tx0, tx1, ty0, ty1 in trk.get(lname, ()):
+                        r = r0 + hw
+                        if tx1 < sx0 - r or tx0 > sx1 + r or ty1 < sy0 - r or ty0 > sy1 + r:
+                            continue
+                        if _seg_seg_dist(px_, py_, bx, by, tr.x1, tr.y1, tr.x2, tr.y2) < r - 1e-6:
                             return False
-                    for v in vias:
-                        if seg_point_dist(v.x, v.y, px_, py_, bx, by) \
-                                < v.diameter / 2 + hw + max(clj, s.clearance_for(v.net)) - 1e-6:
+                    for v, r0 in vias:
+                        r = r0 + hw
+                        if v.x < sx0 - r or v.x > sx1 + r or v.y < sy0 - r or v.y > sy1 + r:
+                            continue
+                        if seg_point_dist(v.x, v.y, px_, py_, bx, by) < r - 1e-6:
                             return False
                     for (hx, hy, hd) in holes:
                         if seg_point_dist(hx, hy, px_, py_, bx, by) < hd / 2 + hw + max(clj, s.hole_clearance):

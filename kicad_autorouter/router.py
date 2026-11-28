@@ -168,6 +168,7 @@ class NetRoute:
     failed_connections: int = 0
     widths: List[float] = field(default_factory=list)   # per segment (net-class width), mm
     why: List[str] = field(default_factory=list)        # why connections failed (if any)
+    pour_pads: List[str] = field(default_factory=list)  # pads joined only by the pour estimate
 
     def width(self, k: int, default: float) -> float:
         return self.widths[k] if k < len(self.widths) else default
@@ -190,8 +191,15 @@ class RouteResult:
 
     def summary(self) -> str:
         total = len(self.nets)
-        lines = [f"Routed {self.complete_nets}/{total} nets completely in "
-                 f"{len(self.passes)} pass(es){' (converged)' if self.converged else ''}."]
+        pour = {n.name: n.pour_pads for n in self.nets.values() if n.pour_pads}
+        n_pour = sum(len(v) for v in pour.values())
+        passes = f"{len(self.passes)} pass(es){' (converged)' if self.converged else ''}"
+        if n_pour:
+            lines = [f"Routed {self.complete_nets}/{total} nets in {passes}; {n_pour} pad(s) are joined only "
+                     "by a pour, which the router estimates. Refill the zones and check KiCad's DRC:"]
+            lines += [f"  {name}: {', '.join(pads)}" for name, pads in sorted(pour.items())]
+        else:
+            lines = [f"Routed {self.complete_nets}/{total} nets completely in {passes}."]
         segs = sum(len(n.segments) for n in self.nets.values())
         vias = sum(len(n.vias) for n in self.nets.values())
         lines.append(f"{segs} track segments, {vias} vias.")
@@ -304,6 +312,13 @@ class Router:
     def _claims(self, job: NetJob, c: int):
         if self._is_wide(job, c):
             return [c] + [c + o for o in self._square(job.claim_r)]
+        if job.neck_r:
+            g = self.pb.grid
+            r = job.neck_r
+            l, xy = divmod(c, g.plane)
+            y, x = divmod(xy, g.nx)
+            return [l * g.plane + yy * g.nx + xx for yy in range(max(0, y - r), min(g.ny, y + r + 1))
+                    for xx in range(max(0, x - r), min(g.nx, x + r + 1))]
         return [c]
 
     # ------------------------------------------------------------------ events
@@ -451,12 +466,25 @@ class Router:
             return None, explored
         return list(ns.out[:n]), explored
 
-    def _astar(self, job: NetJob, sources: Set[int], targets: Optional[Set[int]],
-               bbox: Optional[Tuple[int, int, int, int]], own: Set[int],
-               target_layers: Optional[Set[int]] = None, goal: Optional[bytearray] = None,
-               source_dirs: Optional[Dict[int, int]] = None, allowed: Optional[bytearray] = None,
-               branch: Optional[Dict[int, int]] = None,
-               goal_box: Optional[Tuple[int, int, int, int]] = None, right_angles: bool = False):
+    def _astar(self, job: NetJob, *args, **kw):
+        if not job.via_bad:
+            return self._astar_open(job, *args, **kw)
+        vo = self.pb.via_owner
+        was = [vo[xy] for xy in job.via_bad]
+        for xy in job.via_bad:
+            vo[xy] = BLOCKED
+        try:
+            return self._astar_open(job, *args, **kw)
+        finally:
+            for xy, o in zip(job.via_bad, was):
+                vo[xy] = o
+
+    def _astar_open(self, job: NetJob, sources: Set[int], targets: Optional[Set[int]],
+                    bbox: Optional[Tuple[int, int, int, int]], own: Set[int],
+                    target_layers: Optional[Set[int]] = None, goal: Optional[bytearray] = None,
+                    source_dirs: Optional[Dict[int, int]] = None, allowed: Optional[bytearray] = None,
+                    branch: Optional[Dict[int, int]] = None,
+                    goal_box: Optional[Tuple[int, int, int, int]] = None, right_angles: bool = False):
         """Cheapest path from any source cell to any target cell.
 
         With ``target_layers`` instead of ``targets`` any usable cell on those
@@ -706,16 +734,22 @@ class Router:
         res = set(path)
         if job is not None and job.claim_r:
             for c in path:
-                if self._is_wide(job, c):
+                if job.neck_r or self._is_wide(job, c):
                     res.update(self._claims(job, c))
         for a, b in zip(path, path[1:]):
             la, ra = divmod(a, plane)
             lb, rb = divmod(b, plane)
             if la != lb:   # via
+                if job is not None and job.via_fp:
+                    y0, x0 = divmod(ra, nx)
+                    cols = [(y0 + dy) * nx + x0 + dx for (dx, dy) in job.via_fp
+                            if 0 <= x0 + dx < nx and 0 <= y0 + dy < g.ny]
+                else:
+                    cols = [ra + off for off in self.fp_offsets]
                 for l in range(g.nl):
-                    base = l * plane + ra
-                    for off in self.fp_offsets:
-                        res.add(base + off)
+                    base = l * plane
+                    for q in cols:
+                        res.add(base + q)
                 continue
         return res
 
@@ -914,8 +948,6 @@ class Router:
 
     def _route_net(self, job: NetJob, pass_no: int) -> None:
         self._routed_ids.add(job.id)
-        g = self.pb.grid
-        plane, nx = g.plane, g.nx
         terms = job.terminals
         if job.fanout_layers is not None:
             self._route_fanout(job, pass_no)
@@ -934,6 +966,21 @@ class Router:
             pad_cells |= t.cells
         ends: Dict[int, Optional[int]] = {}   # free route end -> direction to continue in
         margin = 6 + 2 * pass_no
+        close_own_vias, reopen = self._own_via_spacing(job)
+        try:
+            self._connect_terms(job, pass_no, terms, left, tree, tree_pts, own, pad_cells, ends,
+                                margin, close_own_vias, reopen)
+        finally:
+            reopen()
+        job.resources = self._bookable(job, own)
+        for c in job.resources:
+            self.occ[c] += 1
+        self._book_keepout(job)
+
+    def _connect_terms(self, job, pass_no, terms, left, tree, tree_pts, own, pad_cells, ends,
+                       margin, close_own_vias, reopen) -> None:
+        g = self.pb.grid
+        plane, nx = g.plane, g.nx
         while left:
             k = min(left, key=lambda k: min((terms[k].cx - px) ** 2 + (terms[k].cy - py) ** 2
                                             for (px, py) in tree_pts))
@@ -956,6 +1003,7 @@ class Router:
             # branching off the middle of an earlier route: at a right angle or wider
             br = branch_masks(job.paths, pad_cells | set(sdirs), plane, nx) if job.paths else None
             path = None
+            close_own_vias()
             corridor = self._corridor(job, pass_no)
             if corridor is not None:          # first try inside the global route's corridor
                 path, explored = self._astar(job, tree, tgt, None, own, source_dirs=sdirs, allowed=corridor,
@@ -974,6 +1022,7 @@ class Router:
                 path, explored = self._astar(job, tree, tgt, None, own, source_dirs=sdirs, branch=br)
             if path is None and not hopeless:
                 path, explored = self._astar(job, tree, tgt, None, own, right_angles=True)
+            reopen()
             if path is None:
                 job.failed += 1
                 job.fail_notes.append(self._diagnose(
@@ -1006,10 +1055,38 @@ class Router:
             if self._cancel:
                 job.failed += len(left)          # stopped part-way: not complete
                 break
-        job.resources = self._bookable(job, own)
-        for c in job.resources:
-            self.occ[c] += 1
-        self._book_keepout(job)
+
+    def _own_via_spacing(self, job: NetJob):
+        """(close, reopen): a net's own vias may not sit side by side either (hole-to-hole
+        clearance). While a connection is routed, the via spots round the net's vias so far
+        are closed; a via on the very same spot stays open (it is the same via)."""
+        g = self.pb.grid
+        plane, nx, ny = g.plane, g.nx, g.ny
+        s_ = self.pb.settings
+        min_vv = s_.via_drill + max(s_.hole_to_hole, 0.25) + 0.01   # hole centre to centre
+        kv = int(min_vv / g.pitch)
+        near_v = [(dx, dy) for dy in range(-kv, kv + 1) for dx in range(-kv, kv + 1)
+                  if (dx or dy) and math.hypot(dx, dy) * g.pitch < min_vv]
+        via_owner = self.pb.via_owner
+        closed: List[Tuple[int, int]] = []
+
+        def close():
+            cols = {a % plane for p_ in job.paths for a, b in zip(p_, p_[1:]) if a // plane != b // plane}
+            for col in cols:
+                x0_, y0_ = col % nx, col // nx
+                for dx, dy in near_v:
+                    x_, y_ = x0_ + dx, y0_ + dy
+                    if 0 <= x_ < nx and 0 <= y_ < ny:
+                        q = y_ * nx + x_
+                        if q not in cols and via_owner[q] != BLOCKED:
+                            closed.append((q, via_owner[q]))
+                            via_owner[q] = BLOCKED
+
+        def reopen():
+            while closed:
+                q, v = closed.pop()
+                via_owner[q] = v
+        return close, reopen
 
     def _route_fanout(self, job: NetJob, pass_no: int) -> None:
         """Pour net: connect every pad the pour does not reach to the pour.
@@ -1103,33 +1180,7 @@ class Router:
         def ti_key(t):
             return min(t.cells)
 
-        # this net's own vias may not sit side by side either (hole-to-hole clearance):
-        # while a pad is routed, the via spots round the net's vias so far are closed
-        s_ = self.pb.settings
-        min_vv = s_.via_drill + max(s_.hole_clearance, 0.25) + 0.01   # hole centre to centre
-        kv = int(min_vv / g.pitch)
-        near_v = [(dx, dy) for dy in range(-kv, kv + 1) for dx in range(-kv, kv + 1)
-                  if (dx or dy) and math.hypot(dx, dy) * g.pitch < min_vv]
-        via_owner = self.pb.via_owner
-        closed: List[Tuple[int, int]] = []
-
-        def close_round_own_vias():
-            cols = {a % plane for p_ in job.paths for a, b in zip(p_, p_[1:]) if a // plane != b // plane}
-            for col in cols:
-                x0_, y0_ = col % nx, col // nx
-                for dx, dy in near_v:
-                    x_, y_ = x0_ + dx, y0_ + dy
-                    if 0 <= x_ < nx and 0 <= y_ < ny:
-                        q = y_ * nx + x_
-                        if q not in cols and via_owner[q] != BLOCKED:
-                            closed.append((q, via_owner[q]))
-                            via_owner[q] = BLOCKED
-
-        def reopen():
-            while closed:
-                q, v = closed.pop()
-                via_owner[q] = v
-
+        close_round_own_vias, reopen = self._own_via_spacing(job)
         try:
             self._fanout_terms(job, pass_no, terms, goal, goal_box, own, pad_cells, all_layers,
                                plane_goal, via_paths, ti_key, touches, close_round_own_vias, reopen)
@@ -1479,6 +1530,26 @@ class Router:
                 self.pool.close()
                 self.pool = None
 
+    def _route_pass1_alone(self, to_route: List[NetJob]) -> None:
+        """Pass 1 on one core the way the cores do it: every net against the same board,
+        all booked once every net is routed - so one core and many give the same routing."""
+        for job in to_route:
+            self._rip_up(job)
+        done = []
+        for k, job in enumerate(to_route):
+            self._route_net(job, 1)
+            found = job.paths, job.resources, job.failed, job.fail_notes
+            self._rip_up(job)
+            job.paths, job.resources, job.failed, job.fail_notes = found
+            done.append(job)
+            self._emit("net_done", **{"pass": 1, "net": job.name, "index": k + 1, "total": len(to_route)})
+            if self._cancel:
+                break
+        for job in done:
+            for c in job.resources:
+                self.occ[c] += 1
+            self._book_keepout(job)
+
     # ------------------------------------------------------------------ multi-core
     def _start_pool(self, n_nets: int) -> None:
         from . import parallel
@@ -1500,6 +1571,9 @@ class Router:
             self._emit("workers", **{"workers": 1, "error": f"{type(exc).__name__}: {exc}"})
 
     def _route_pass(self, to_route: List[NetJob], pass_no: int) -> None:
+        if self.pool is None and pass_no == 1:
+            self._route_pass1_alone(to_route)
+            return
         if self.pool is None or pass_no > 1:
             if self.pool is not None:        # the parallel part is over: free the cores
                 self.pool.close()
@@ -1608,7 +1682,7 @@ class Router:
             n_over = len(over)
             if n_over < best_over:
                 best_over, best_pass = n_over, pass_no
-            elif over and pass_no - best_pass >= STALL_PASSES:
+            elif over and pass_no - best_pass >= (s.stall_passes or STALL_PASSES):
                 self.stalled = True
                 break
             # capped: beyond this the price only blinds the search (it stops heading for its
@@ -2989,7 +3063,7 @@ class Router:
         g = self.pb.grid
         plane, nx, ny = g.plane, g.nx, g.ny
         s_ = self.pb.settings
-        min_vv = s_.via_drill + max(s_.hole_clearance, 0.25) + 0.01
+        min_vv = s_.via_drill + max(s_.hole_to_hole, 0.25) + 0.01
         kv = int(min_vv / g.pitch)
         near_v = [(dx, dy) for dy in range(-kv, kv + 1) for dx in range(-kv, kv + 1)
                   if (dx or dy) and math.hypot(dx, dy) * g.pitch < min_vv]
@@ -3191,6 +3265,9 @@ class Router:
                         if key not in seen_v:
                             seen_v.add(key)
                             nr.vias.append(v)
+            if j.fanout_layers is not None:
+                nr.pour_pads = sorted(t.label for t in j.terminals if t.label and
+                                      not any(c in t.cells for p in j.paths for c in p))
             nr.complete = j.failed == 0 and j.unreachable == 0 and j.name not in removed
             nr.failed_connections = j.failed + j.unreachable
             if j.fail_notes and not nr.complete:
